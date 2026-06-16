@@ -4,6 +4,7 @@ import (
 	"errors"
 	"math"
 	"reflect"
+	"sync"
 	"unicode"
 	"unicode/utf8"
 
@@ -144,7 +145,8 @@ func (intr *treeInterpreter) execute(node parsing.ASTNode, value any, functionCa
 			return intr.execute(node.Children[0], data, functionCaller)
 		}, nil
 	case parsing.ASTFunctionExpression:
-		resolvedArgs := []any{}
+		// Pre-allocate with exact capacity to avoid growslice during append.
+		resolvedArgs := make([]any, 0, len(node.Children))
 		for _, arg := range node.Children {
 			current, err := intr.execute(arg, value, functionCaller)
 			if err != nil {
@@ -233,20 +235,17 @@ func (intr *treeInterpreter) execute(node parsing.ASTNode, value any, functionCa
 		// doesn't mutate value
 		return value, nil
 	case parsing.ASTLetExpression:
-		// save bindings state
-		bindings := intr.bindings
-		// retore bindings state
-		defer func() {
-			intr.bindings = bindings
-		}()
-		// evalute bindings first, then evaluate expression
+		// Save bindings state and restore explicitly at every return point.
+		// Avoids a closure defer inside the non-inlineable execute(), which
+		// would prevent open-coded defer optimisation in Go 1.22+.
+		savedBindings := intr.bindings
 		if _, err := intr.execute(node.Children[0], value, functionCaller); err != nil {
+			intr.bindings = savedBindings
 			return nil, err
-		} else if value, err := intr.execute(node.Children[1], value, functionCaller); err != nil {
-			return nil, err
-		} else {
-			return value, nil
 		}
+		result, err := intr.execute(node.Children[1], value, functionCaller)
+		intr.bindings = savedBindings
+		return result, err
 	case parsing.ASTVariable:
 		if value, err := binding.Resolve(node.Value.(string), intr.bindings); err != nil {
 			return nil, err
@@ -466,6 +465,41 @@ func extractField(value any, field string) (any, error) {
 	return extractFieldUsingReflection(reflect.ValueOf(value), field)
 }
 
+// fieldCacheKey identifies a (struct type, jmespath field name) pair.
+type fieldCacheKey struct {
+	t    reflect.Type
+	name string // original jmespath name, e.g. "serial"
+}
+
+// fieldIndexCache maps fieldCacheKey to the []int index path returned by
+// reflect.Type.FieldByName.  A nil slice means the field does not exist on
+// that type.  The cache is written at most once per unique (type, name) pair
+// and read on every subsequent call, making sync.Map the right choice here.
+var fieldIndexCache sync.Map
+
+// cachedFieldIndex returns the reflect struct-field index path for the given
+// jmespath field name on type t, converting the first character to upper-case
+// to match exported Go struct field naming conventions.
+//
+// Results are memoised in fieldIndexCache so reflect.Type.FieldByName (an
+// O(n fields) linear scan) is only paid once per unique (type, name) pair.
+func cachedFieldIndex(t reflect.Type, jmespathName string) ([]int, bool) {
+	first, n := utf8.DecodeRuneInString(jmespathName)
+	goName := string(unicode.ToUpper(first)) + jmespathName[n:]
+	key := fieldCacheKey{t: t, name: jmespathName}
+	if v, ok := fieldIndexCache.Load(key); ok {
+		idx := v.([]int)
+		return idx, idx != nil
+	}
+	sf, found := t.FieldByName(goName)
+	var idx []int
+	if found {
+		idx = sf.Index
+	}
+	fieldIndexCache.Store(key, idx)
+	return idx, found
+}
+
 func extractFieldUsingReflection(value reflect.Value, field string) (any, error) {
 	if value.Kind() == reflect.Ptr {
 		if value.IsNil() {
@@ -473,11 +507,8 @@ func extractFieldUsingReflection(value reflect.Value, field string) (any, error)
 		}
 		return extractFieldUsingReflection(value.Elem(), field)
 	} else if value.Kind() == reflect.Struct {
-		first, n := utf8.DecodeRuneInString(field)
-		fieldName := string(unicode.ToUpper(first)) + field[n:]
-		value := value.FieldByName(fieldName)
-		if value.IsValid() {
-			return value.Interface(), nil
+		if idx, found := cachedFieldIndex(value.Type(), field); found {
+			return value.FieldByIndex(idx).Interface(), nil
 		}
 	} else if value.Kind() == reflect.Map {
 		keyType := value.Type().Key()
