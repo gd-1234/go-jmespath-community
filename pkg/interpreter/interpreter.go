@@ -4,6 +4,7 @@ import (
 	"errors"
 	"math"
 	"reflect"
+	"sync"
 	"unicode"
 	"unicode/utf8"
 
@@ -123,7 +124,8 @@ func (intr *treeInterpreter) Execute(node parsing.ASTNode, value interface{}) (i
 			return intr.Execute(node.Children[0], data)
 		}, nil
 	case parsing.ASTFunctionExpression:
-		resolvedArgs := []interface{}{}
+		// Pre-allocate with exact capacity to avoid growslice during append.
+		resolvedArgs := make([]any, 0, len(node.Children))
 		for _, arg := range node.Children {
 			current, err := intr.Execute(arg, value)
 			if err != nil {
@@ -211,6 +213,36 @@ func (intr *treeInterpreter) Execute(node parsing.ASTNode, value interface{}) (i
 		return value, nil
 	case parsing.ASTRootNode:
 		return intr.root, nil
+	case parsing.ASTBindings:
+		bindings := intr.bindings
+		for _, child := range node.Children {
+			if value, err := intr.execute(child.Children[1], value, functionCaller); err != nil {
+				return nil, err
+			} else {
+				bindings = bindings.Register(child.Children[0].Value.(string), binding.NewBinding(value))
+			}
+		}
+		intr.bindings = bindings
+		// doesn't mutate value
+		return value, nil
+	case parsing.ASTLetExpression:
+		// Save bindings state and restore explicitly at every return point.
+		// Avoids a closure defer inside the non-inlineable execute(), which
+		// would prevent open-coded defer optimisation in Go 1.22+.
+		savedBindings := intr.bindings
+		if _, err := intr.execute(node.Children[0], value, functionCaller); err != nil {
+			intr.bindings = savedBindings
+			return nil, err
+		}
+		result, err := intr.execute(node.Children[1], value, functionCaller)
+		intr.bindings = savedBindings
+		return result, err
+	case parsing.ASTVariable:
+		if value, err := binding.Resolve(node.Value.(string), intr.bindings); err != nil {
+			return nil, err
+		} else {
+			return value, nil
+		}
 	case parsing.ASTIndex:
 		if sliceType, ok := value.([]interface{}); ok {
 			index := node.Value.(int)
@@ -433,7 +465,65 @@ func (intr *treeInterpreter) fieldFromStruct(key string, value interface{}) inte
 	return nil
 }
 
-func (intr *treeInterpreter) flattenWithReflection(value interface{}) (interface{}, error) {
+// fieldCacheKey identifies a (struct type, jmespath field name) pair.
+type fieldCacheKey struct {
+	t    reflect.Type
+	name string // original jmespath name, e.g. "serial"
+}
+
+// fieldIndexCache maps fieldCacheKey to the []int index path returned by
+// reflect.Type.FieldByName.  A nil slice means the field does not exist on
+// that type.  The cache is written at most once per unique (type, name) pair
+// and read on every subsequent call, making sync.Map the right choice here.
+var fieldIndexCache sync.Map
+
+// cachedFieldIndex returns the reflect struct-field index path for the given
+// jmespath field name on type t, converting the first character to upper-case
+// to match exported Go struct field naming conventions.
+//
+// Results are memoised in fieldIndexCache so reflect.Type.FieldByName (an
+// O(n fields) linear scan) is only paid once per unique (type, name) pair.
+func cachedFieldIndex(t reflect.Type, jmespathName string) ([]int, bool) {
+	first, n := utf8.DecodeRuneInString(jmespathName)
+	goName := string(unicode.ToUpper(first)) + jmespathName[n:]
+	key := fieldCacheKey{t: t, name: jmespathName}
+	if v, ok := fieldIndexCache.Load(key); ok {
+		idx := v.([]int)
+		return idx, idx != nil
+	}
+	sf, found := t.FieldByName(goName)
+	var idx []int
+	if found {
+		idx = sf.Index
+	}
+	fieldIndexCache.Store(key, idx)
+	return idx, found
+}
+
+func extractFieldUsingReflection(value reflect.Value, field string) (any, error) {
+	if value.Kind() == reflect.Ptr {
+		if value.IsNil() {
+			return nil, nil
+		}
+		return extractFieldUsingReflection(value.Elem(), field)
+	} else if value.Kind() == reflect.Struct {
+		if idx, found := cachedFieldIndex(value.Type(), field); found {
+			return value.FieldByIndex(idx).Interface(), nil
+		}
+	} else if value.Kind() == reflect.Map {
+		keyType := value.Type().Key()
+		if reflect.TypeOf(field).ConvertibleTo(keyType) {
+			key := reflect.ValueOf(field)
+			value := value.MapIndex(key.Convert(keyType))
+			if value.IsValid() {
+				return value.Interface(), nil
+			}
+		}
+	}
+	return nil, nil
+}
+
+func (intr *treeInterpreter) flattenWithReflection(value any) (any, error) {
 	v := reflect.ValueOf(value)
 	flattened := []interface{}{}
 	for i := 0; i < v.Len(); i++ {
